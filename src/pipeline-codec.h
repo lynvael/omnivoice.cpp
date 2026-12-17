@@ -57,6 +57,13 @@ struct PipelineCodec {
     ggml_backend_t       backend;
     ggml_backend_sched_t sched;
 
+    // Decode-only tokenizer GGUF (KV omnivoice.tokenizer.decode_only = true):
+    // the encoder side (fc, DAC encoder, semantic encoder, HuBERT stack) is
+    // absent from the file. The decode path (RVQ + fc2 + DAC decoder) loads
+    // fully; pipeline_codec_encode() refuses with a logged error instead of
+    // touching null weights. False for stock full-tokenizer GGUFs.
+    bool decode_only;
+
     // Audio metadata read from GGUF KV
     int sample_rate;  // 24000
     int hop_length;   // 960 (cumulative DAC upsample stride)

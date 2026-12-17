@@ -59,6 +59,10 @@ bool pipeline_codec_load(PipelineCodec * pc, const char * gguf_path, BackendPair
         return false;
     }
 
+    // Decode-only tokenizer GGUF (written by our compact-tokenizer converter):
+    // encoder-side tensors are absent, load the decode path only.
+    pc->decode_only = gf_get_bool(pc->gguf, "omnivoice.tokenizer.decode_only");
+
     // RVQ: 8 codebooks * 5 tensors (embed + project_in w/b + project_out w/b)
     // = 40, plus fc2 weight + bias and fc weight + bias = 44. We pad to 64 for headroom.
     wctx_init(&pc->wctx, 64);
@@ -79,13 +83,18 @@ bool pipeline_codec_load(PipelineCodec * pc, const char * gguf_path, BackendPair
         return false;
     }
 
-    pc->fc_w = gf_load_tensor(&pc->wctx, pc->gguf, "fc.weight");
-    pc->fc_b = gf_load_tensor_f32(&pc->wctx, pc->gguf, "fc.bias");
-    if (!pc->fc_w || !pc->fc_b) {
-        ov_log(OV_LOG_ERROR, "[PipelineCodec] missing fc.weight or fc.bias");
-        wctx_free(&pc->wctx);
-        gf_close(&pc->gguf);
-        return false;
+    // fc belongs to the encode path only. gf_load_tensor throws on a missing
+    // tensor, so the decode-only GGUF must skip the load entirely rather than
+    // rely on the null check below.
+    if (!pc->decode_only) {
+        pc->fc_w = gf_load_tensor(&pc->wctx, pc->gguf, "fc.weight");
+        pc->fc_b = gf_load_tensor_f32(&pc->wctx, pc->gguf, "fc.bias");
+        if (!pc->fc_w || !pc->fc_b) {
+            ov_log(OV_LOG_ERROR, "[PipelineCodec] missing fc.weight or fc.bias");
+            wctx_free(&pc->wctx);
+            gf_close(&pc->gguf);
+            return false;
+        }
     }
 
     if (!wctx_alloc(&pc->wctx, backend)) {
@@ -101,6 +110,22 @@ bool pipeline_codec_load(PipelineCodec * pc, const char * gguf_path, BackendPair
         wctx_free(&pc->wctx);
         gf_close(&pc->gguf);
         return false;
+    }
+
+    // Decode-only GGUF ends here: everything below (DAC encoder, semantic
+    // encoder, HuBERT feature stack) is the encode path and its tensors are
+    // absent from the file. pipeline_codec_free stays safe on the zeroed
+    // encoder modules; pipeline_codec_encode refuses decode-only pipelines.
+    if (pc->decode_only) {
+        gf_close(&pc->gguf);
+        ov_log(OV_LOG_INFO, "[PipelineCodec] Loaded decode-only codec: sr=%d hop=%d backend=%s (encode disabled)",
+               pc->sample_rate, pc->hop_length, ggml_backend_name(backend));
+        pc->sched = backend_sched_new(bp, 4096);
+        if (!pc->sched) {
+            pipeline_codec_free(pc);
+            return false;
+        }
+        return true;
     }
 
     // DAC encoder mirrors the same private weight ctx pattern. It is the
@@ -362,6 +387,12 @@ std::vector<int32_t> pipeline_codec_encode(PipelineCodec * pc,
                                            const float *   audio_24k,
                                            int             n_samples,
                                            const char *    dump_dir) {
+    if (pc->decode_only || !pc->fc_w || !pc->fc_b) {
+        ov_log(OV_LOG_ERROR,
+               "[PipelineCodec] encode unavailable: decode-only tokenizer GGUF carries no encoder weights "
+               "(fc / DAC encoder / semantic encoder / HuBERT)");
+        return {};
+    }
     if (n_samples <= 0) {
         return {};
     }
