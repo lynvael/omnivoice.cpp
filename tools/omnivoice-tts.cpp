@@ -67,7 +67,13 @@ static void print_usage(const char * prog) {
             "  --format <fmt>          WAV output format: wav16, wav24, wav32 (default: wav16)\n"
             "  --lang <str>            Language label (default 'None')\n"
             "  --instruct <str>        Style instruction (default 'None')\n"
-            "  --duration <sec>        Output duration in seconds (default: estimate from text)\n"
+            "  --duration <sec>        Output duration in seconds (default: estimate from text; overrides --speed)\n"
+            "  --speed <float>         Speech speed multiplier, >1 faster (default: 1.0, range 0.25..4.0)\n"
+            "  --guidance-scale <float> CFG guidance scale, 0 disables CFG (default: 2.0, >= 0)\n"
+            "  --t-shift <float>       MaskGIT timestep shift (default: 0.1, > 0)\n"
+            "  --layer-penalty-factor <float> Layer penalty factor (default: 5.0, >= 0)\n"
+            "  --position-temperature <float> Position sampling temperature (default: 5.0, >= 0)\n"
+            "  --class-temperature <float> Class sampling temperature, 0 greedy (default: 0.0, >= 0)\n"
             "  --no-denoise            Omit the <|denoise|> prefix\n"
             "  --ref-wav <path>        Reference WAV for voice cloning\n"
             "  --ref-text <path>       Transcript file for the reference (required with --ref-wav / --ref-rvq)\n"
@@ -84,7 +90,8 @@ static void print_usage(const char * prog) {
             "  --dump <dir>            Dump intermediate tensors (f32) to <dir>\n"
             "  --llm-test <input.bin>  Full LLM forward, dump audio_logits\n"
             "  --maskgit-test          Greedy MaskGIT decoder, dump audio_tokens [K, T]\n"
-            "                          (no codec decode, reads target text from stdin)\n",
+            "                          (no codec decode, reads target text from stdin;\n"
+            "                          temperatures forced greedy regardless of flags)\n",
             prog);
 }
 
@@ -104,6 +111,20 @@ static std::string read_stdin_text() {
         s.pop_back();
     }
     return s;
+}
+
+// Strict float arg parse: whole string consumed, no trailing garbage.
+static bool parse_float_arg(const char * s, float & out) {
+    if (!s || !*s) {
+        return false;
+    }
+    char * end = nullptr;
+    float  v   = std::strtof(s, &end);
+    if (end == s || *end != '\0') {
+        return false;
+    }
+    out = v;
+    return true;
 }
 
 // Read a small text file (transcript) into a string, normalised to UTF-8.
@@ -237,6 +258,12 @@ static int run_srt_dub(ov_context *                 ov,
                        bool                         prompt_denoise,
                        bool                         preprocess_prompt,
                        int                          mg_steps,
+                       float                        speed,
+                       float                        guidance_scale,
+                       float                        t_shift,
+                       float                        layer_penalty_factor,
+                       float                        position_temperature,
+                       float                        class_temperature,
                        uint64_t                     seed_resolved,
                        const char *                 dump_dir,
                        const char *                 output_path,
@@ -283,23 +310,29 @@ static int run_srt_dub(ov_context *                 ov,
 
         ov_tts_params p;
         ov_tts_default_params(&p);
-        p.text              = c.text.c_str();
-        p.lang              = lang.c_str();
-        p.instruct          = prompt_instruct ? prompt_instruct : "";
-        p.T_override        = ov_duration_sec_to_tokens(ov, (float) slot);
-        p.denoise           = prompt_denoise;
-        p.preprocess_prompt = preprocess_prompt;
-        p.postproc          = false;
-        p.mg_seed           = seed_resolved;
+        p.text                    = c.text.c_str();
+        p.lang                    = lang.c_str();
+        p.instruct                = prompt_instruct ? prompt_instruct : "";
+        p.T_override              = ov_duration_sec_to_tokens(ov, (float) slot);
+        p.denoise                 = prompt_denoise;
+        p.preprocess_prompt       = preprocess_prompt;
+        p.postproc                = false;
+        p.speed                   = speed;
+        p.mg_guidance_scale       = guidance_scale;
+        p.mg_t_shift              = t_shift;
+        p.mg_layer_penalty_factor = layer_penalty_factor;
+        p.mg_position_temperature = position_temperature;
+        p.mg_class_temperature    = class_temperature;
+        p.mg_seed                 = seed_resolved;
         if (mg_steps > 0) {
             p.mg_num_step = mg_steps;
         }
-        p.ref_audio_24k    = ref_audio.empty() ? nullptr : ref_audio.data();
-        p.ref_n_samples    = (int) ref_audio.size();
-        p.ref_audio_tokens = ref_tokens.empty() ? nullptr : ref_tokens.data();
-        p.ref_T            = ref_T;
-        p.ref_text         = ref_text.c_str();
-        p.dump_dir         = dump_dir;
+        p.ref_audio_24k           = ref_audio.empty() ? nullptr : ref_audio.data();
+        p.ref_n_samples           = (int) ref_audio.size();
+        p.ref_audio_tokens        = ref_tokens.empty() ? nullptr : ref_tokens.data();
+        p.ref_T                   = ref_T;
+        p.ref_text                = ref_text.c_str();
+        p.dump_dir                = dump_dir;
 
         ov_audio seg = {};
         if (ov_synthesize(ov, &p, &seg) != OV_STATUS_OK) {
@@ -390,6 +423,12 @@ static int run_tts_via_ov(const char * model_path,
                           bool         stream_by_line,
                           const char * srt_path,
                           int          mg_steps,
+                          float        speed,
+                          float        guidance_scale,
+                          float        t_shift,
+                          float        layer_penalty_factor,
+                          float        position_temperature,
+                          float        class_temperature,
                           uint64_t     seed_resolved,
                           const char * dump_dir,
                           const char * output_path,
@@ -454,7 +493,8 @@ static int run_tts_via_ov(const char * model_path,
     // streaming and buffered paths below.
     if (srt_path) {
         rc = run_srt_dub(ov, srt_path, ref_audio, ref_tokens, ref_T, ref_text, lang, prompt_instruct, prompt_denoise,
-                         preprocess_prompt, mg_steps, seed_resolved, dump_dir, output_path, wav_fmt);
+                         preprocess_prompt, mg_steps, speed, guidance_scale, t_shift, layer_penalty_factor,
+                         position_temperature, class_temperature, seed_resolved, dump_dir, output_path, wav_fmt);
         ov_free(ov);
         return rc;
     }
@@ -521,24 +561,30 @@ static int run_tts_via_ov(const char * model_path,
             }
             ov_tts_params params;
             ov_tts_default_params(&params);
-            params.text                = chunk_text.c_str();
-            params.lang                = lang.c_str();
-            params.instruct            = prompt_instruct ? prompt_instruct : "";
-            params.T_override          = T_override;
-            params.chunk_duration_sec  = chunk_duration_sec;
-            params.chunk_threshold_sec = chunk_threshold_sec;
-            params.denoise             = prompt_denoise;
-            params.preprocess_prompt   = preprocess_prompt;
-            params.mg_seed             = seed_resolved;
+            params.text                    = chunk_text.c_str();
+            params.lang                    = lang.c_str();
+            params.instruct                = prompt_instruct ? prompt_instruct : "";
+            params.T_override              = T_override;
+            params.chunk_duration_sec      = chunk_duration_sec;
+            params.chunk_threshold_sec     = chunk_threshold_sec;
+            params.denoise                 = prompt_denoise;
+            params.preprocess_prompt       = preprocess_prompt;
+            params.speed                   = speed;
+            params.mg_guidance_scale       = guidance_scale;
+            params.mg_t_shift              = t_shift;
+            params.mg_layer_penalty_factor = layer_penalty_factor;
+            params.mg_position_temperature = position_temperature;
+            params.mg_class_temperature    = class_temperature;
+            params.mg_seed                 = seed_resolved;
             if (mg_steps > 0) {
                 params.mg_num_step = mg_steps;
             }
-            params.ref_audio_24k    = ref_audio.empty() ? nullptr : ref_audio.data();
-            params.ref_n_samples    = (int) ref_audio.size();
-            params.ref_audio_tokens = ref_tokens.empty() ? nullptr : ref_tokens.data();
-            params.ref_T            = ref_T;
-            params.ref_text         = ref_text.c_str();
-            params.dump_dir         = dump_dir;
+            params.ref_audio_24k           = ref_audio.empty() ? nullptr : ref_audio.data();
+            params.ref_n_samples           = (int) ref_audio.size();
+            params.ref_audio_tokens        = ref_tokens.empty() ? nullptr : ref_tokens.data();
+            params.ref_T                   = ref_T;
+            params.ref_text                = ref_text.c_str();
+            params.dump_dir                = dump_dir;
             params.on_chunk         = [](const float * s, int n, void * ud) -> bool {
                 return wav_stream_write((wav_stream *) ud, s, n);
             };
@@ -629,24 +675,30 @@ static int run_tts_via_ov(const char * model_path,
     // sets the lot; the CLI seed lands on mg_seed below.
     ov_tts_params params;
     ov_tts_default_params(&params);
-    params.text                = text.c_str();
-    params.lang                = lang.c_str();
-    params.instruct            = prompt_instruct ? prompt_instruct : "";
-    params.T_override          = T_override;
-    params.chunk_duration_sec  = chunk_duration_sec;
-    params.chunk_threshold_sec = chunk_threshold_sec;
-    params.denoise             = prompt_denoise;
-    params.preprocess_prompt   = preprocess_prompt;
-    params.mg_seed             = seed_resolved;
+    params.text                    = text.c_str();
+    params.lang                    = lang.c_str();
+    params.instruct                = prompt_instruct ? prompt_instruct : "";
+    params.T_override              = T_override;
+    params.chunk_duration_sec      = chunk_duration_sec;
+    params.chunk_threshold_sec     = chunk_threshold_sec;
+    params.denoise                 = prompt_denoise;
+    params.preprocess_prompt       = preprocess_prompt;
+    params.speed                   = speed;
+    params.mg_guidance_scale       = guidance_scale;
+    params.mg_t_shift              = t_shift;
+    params.mg_layer_penalty_factor = layer_penalty_factor;
+    params.mg_position_temperature = position_temperature;
+    params.mg_class_temperature    = class_temperature;
+    params.mg_seed                 = seed_resolved;
     if (mg_steps > 0) {
         params.mg_num_step = mg_steps;
     }
-    params.ref_audio_24k    = ref_audio.empty() ? nullptr : ref_audio.data();
-    params.ref_n_samples    = (int) ref_audio.size();
-    params.ref_audio_tokens = ref_tokens.empty() ? nullptr : ref_tokens.data();
-    params.ref_T            = ref_T;
-    params.ref_text         = ref_text.c_str();
-    params.dump_dir         = dump_dir;
+    params.ref_audio_24k           = ref_audio.empty() ? nullptr : ref_audio.data();
+    params.ref_n_samples           = (int) ref_audio.size();
+    params.ref_audio_tokens        = ref_tokens.empty() ? nullptr : ref_tokens.data();
+    params.ref_T                   = ref_T;
+    params.ref_text                = ref_text.c_str();
+    params.dump_dir                = dump_dir;
 
     ov_audio audio = {};
     if (ov_synthesize(ov, &params, &audio) != OV_STATUS_OK) {
@@ -694,6 +746,12 @@ static int main_impl(int argc, char ** argv) {
     bool         clamp_fp16             = false;
     int          seed_arg               = -1;
     int          mg_steps               = 0;
+    float        speed                  = 1.0f;
+    float        guidance_scale         = 2.0f;
+    float        t_shift                = 0.1f;
+    float        layer_penalty_factor   = 5.0f;
+    float        position_temperature   = 5.0f;
+    float        class_temperature      = 0.0f;
     const char * dump_dir               = NULL;
     WavFormat    wav_fmt                = WAV_S16;
 
@@ -742,6 +800,40 @@ static int main_impl(int argc, char ** argv) {
             mg_steps = atoi(argv[++i]);
             if (mg_steps < 1) {
                 fprintf(stderr, "[CLI] ERROR: --steps must be >= 1\n");
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--speed") == 0 && i + 1 < argc) {
+            if (!parse_float_arg(argv[++i], speed) || !std::isfinite(speed) || speed < 0.25f || speed > 4.0f) {
+                fprintf(stderr, "[CLI] ERROR: --speed must be a finite number between 0.25 and 4.0\n");
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--guidance-scale") == 0 && i + 1 < argc) {
+            if (!parse_float_arg(argv[++i], guidance_scale) || !std::isfinite(guidance_scale) ||
+                guidance_scale < 0.0f) {
+                fprintf(stderr, "[CLI] ERROR: --guidance-scale must be a finite number >= 0\n");
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--t-shift") == 0 && i + 1 < argc) {
+            if (!parse_float_arg(argv[++i], t_shift) || !std::isfinite(t_shift) || t_shift <= 0.0f) {
+                fprintf(stderr, "[CLI] ERROR: --t-shift must be a finite number > 0\n");
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--layer-penalty-factor") == 0 && i + 1 < argc) {
+            if (!parse_float_arg(argv[++i], layer_penalty_factor) || !std::isfinite(layer_penalty_factor) ||
+                layer_penalty_factor < 0.0f) {
+                fprintf(stderr, "[CLI] ERROR: --layer-penalty-factor must be a finite number >= 0\n");
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--position-temperature") == 0 && i + 1 < argc) {
+            if (!parse_float_arg(argv[++i], position_temperature) || !std::isfinite(position_temperature) ||
+                position_temperature < 0.0f) {
+                fprintf(stderr, "[CLI] ERROR: --position-temperature must be a finite number >= 0\n");
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--class-temperature") == 0 && i + 1 < argc) {
+            if (!parse_float_arg(argv[++i], class_temperature) || !std::isfinite(class_temperature) ||
+                class_temperature < 0.0f) {
+                fprintf(stderr, "[CLI] ERROR: --class-temperature must be a finite number >= 0\n");
                 return 1;
             }
         } else if (strcmp(argv[i], "--dump") == 0 && i + 1 < argc) {
@@ -826,7 +918,8 @@ static int main_impl(int argc, char ** argv) {
         return run_tts_via_ov(model_path, codec_path, device, use_fa, clamp_fp16, ref_wav_path, ref_rvq_path,
                               ref_text_path, prompt_lang, prompt_instruct, prompt_duration_sec, prompt_denoise,
                               preprocess_prompt, chunk_duration_sec, chunk_threshold_sec, stream_by_line, srt_path,
-                              mg_steps, seed_resolved, dump_dir, output_path, wav_fmt);
+                              mg_steps, speed, guidance_scale, t_shift, layer_penalty_factor, position_temperature,
+                              class_temperature, seed_resolved, dump_dir, output_path, wav_fmt);
     }
 
     BackendPair bp = backend_init("LM", device);
@@ -864,11 +957,13 @@ static int main_impl(int argc, char ** argv) {
         if (!load_omnivoice_tokenizer(&tok, model_path)) {
             rc = 1;
         } else {
-            // Force fully greedy run for bytewise reproducibility against the
-            // reference dump. Both temperatures at zero collapse the gumbel
-            // paths, so the CLI seed has no effect here but is wired in for
-            // consistency with the synthesis path.
+            // Greedy run for bytewise reproducibility against the reference
+            // dump: temperatures stay pinned to zero regardless of CLI flags,
+            // so the seed has no effect but is wired in for consistency.
             MaskgitConfig mg_cfg        = {};
+            mg_cfg.guidance_scale       = guidance_scale;
+            mg_cfg.t_shift              = t_shift;
+            mg_cfg.layer_penalty_factor = layer_penalty_factor;
             mg_cfg.class_temperature    = 0.0f;
             mg_cfg.position_temperature = 0.0f;
             mg_cfg.seed                 = seed_resolved;
@@ -895,7 +990,7 @@ static int main_impl(int argc, char ** argv) {
                         prompt_duration_tokens = 1;
                     }
                 } else {
-                    prompt_duration_tokens = duration_estimate_tokens(text, "", 0);
+                    prompt_duration_tokens = duration_estimate_tokens(text, "", 0, speed);
                 }
 
                 std::vector<int32_t> tokens =

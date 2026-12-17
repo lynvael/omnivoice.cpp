@@ -198,9 +198,12 @@ int pipeline_tts_duration_sec_to_tokens(const PipelineCodec * pc, float duration
 // The ov_tts_params struct, the ov_audio struct, the ov_status enum and the
 // ov_audio_free entry are declared in omnivoice.h; this entry consumes them
 // directly.
+// speed is the validated effective speech speed (1.0 when absent / old ABI),
+// resolved by the ABI boundary so the pipeline never interprets ABI tails.
 ov_status pipeline_tts_synthesize(PipelineTTS *         pt,
                                   PipelineCodec *       pc,
                                   const BPETokenizer *  tok,
                                   const VoiceDesign *   vd,
                                   const ov_tts_params * params,
-                                  ov_audio *            out);
+                                  ov_audio *            out,
+                                  float                 speed = 1.0f);

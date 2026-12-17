@@ -54,7 +54,7 @@ extern "C" {
 // There is no separate semver triple. The runtime build identity is the
 // git short hash + commit date string returned by ov_version(); for
 // binding compat checks, OV_ABI_VERSION is the only number that matters.
-#define OV_ABI_VERSION 4
+#define OV_ABI_VERSION 5
 
 // Returns a static string of the form "<git-hash> (<date>)" identifying
 // the exact commit this binary was built from. Safe to call from any
@@ -252,12 +252,18 @@ struct ov_tts_params {
     // either way. Tail field: kept last for ABI growth, read only when
     // abi_version >= 3. The streaming path always post filters.
     bool postproc;
+
+    // Speech speed multiplier, default 1.0, > 1 faster speech. Tail field:
+    // kept last for ABI growth, read only when abi_version >= 5. A non-zero
+    // T_override (duration) overrides speed. The core requires a finite
+    // value > 0; the HTTP server and CLI enforce 0.25..4.0.
+    float speed;
 };
 
 // Initialise to the standard defaults. Strings NULL, T_override 0,
 // chunk_duration_sec 15, chunk_threshold_sec 30, denoise true,
 // preprocess_prompt true, MaskGIT defaults as above, every reference
-// pointer NULL, dump_dir NULL, cancel NULL, postproc true.
+// pointer NULL, dump_dir NULL, cancel NULL, postproc true, speed 1.0.
 OV_API void ov_tts_default_params(struct ov_tts_params * p);
 
 // Run the full TTS synthesis. Resolves the instruct against the bundled

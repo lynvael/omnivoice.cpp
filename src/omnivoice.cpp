@@ -22,6 +22,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -210,6 +211,7 @@ void ov_tts_default_params(struct ov_tts_params * p) {
     p->on_chunk                = nullptr;
     p->on_chunk_user_data      = nullptr;
     p->postproc                = true;
+    p->speed                   = 1.0f;
 }
 
 struct ov_context * ov_init(const struct ov_init_params * params) {
@@ -325,6 +327,19 @@ enum ov_status ov_synthesize(struct ov_context * ov, const struct ov_tts_params 
         }
         return OV_STATUS_INVALID_PARAMS;
     }
+    // Speed is a tail field from ABI 5. Older callers keep 1.0 without
+    // reading the tail; newer callers must supply a finite positive value.
+    float speed = 1.0f;
+    if (params->abi_version >= 5) {
+        if (!std::isfinite(params->speed) || params->speed <= 0.0f) {
+            ov_set_error("ov_synthesize: speed must be finite and > 0 (got %g)", (double) params->speed);
+            if (out) {
+                ov_audio_free(out);
+            }
+            return OV_STATUS_INVALID_PARAMS;
+        }
+        speed = params->speed;
+    }
     if (!ov->codec_loaded) {
         ov_set_error("ov_synthesize: codec not loaded (pass codec_path to ov_init)");
         if (out) {
@@ -346,7 +361,7 @@ enum ov_status ov_synthesize(struct ov_context * ov, const struct ov_tts_params 
     // converted to OV_STATUS_GENERATE_FAILED so an exception never crosses
     // the extern "C" boundary.
     try {
-        return pipeline_tts_synthesize(&ov->pt, &ov->pc, &ov->tok, &ov->vd, params, out);
+        return pipeline_tts_synthesize(&ov->pt, &ov->pc, &ov->tok, &ov->vd, params, out, speed);
     } catch (const std::exception & e) {
         ov_set_error("%s", e.what());
         ov_log(OV_LOG_ERROR, "[OmniVoice] %s", e.what());

@@ -25,6 +25,7 @@
 #include "audio-io.h"
 #include "yyjson.h"
 
+#include <cfloat>
 #include <cmath>
 #include <csignal>
 #include <cstdint>
@@ -34,7 +35,15 @@
 #include <string>
 #include <vector>
 
-// One synthesis request parsed from the OAI JSON body.
+// Maximum accepted 'duration' value in seconds for POST /v1/audio/speech.
+#define OV_SERVER_MAX_DURATION_SEC 300.0
+
+// Maximum accepted 'chunk_duration' / 'chunk_threshold' in seconds.
+#define OV_SERVER_MAX_CHUNK_SEC 3600.0
+
+// One synthesis request parsed from the OAI JSON body. Generation fields
+// default to the core defaults so an absent field keeps the reference
+// behaviour.
 struct tts_request {
     std::string input;         // text to speak
     std::string lang;          // language label, empty keeps the server default
@@ -46,6 +55,21 @@ struct tts_request {
     // random seed per request, matching the CLI convention; anything
     // else forwards verbatim for reproducible output.
     int64_t seed;
+
+    // Generation parameters, all optional in the JSON body.
+    double speed                 = 1.0;   // 0.25..4.0
+    double duration              = 0.0;   // seconds, 0 = estimate from text
+    int    num_step              = 32;    // alias 'steps'
+    double guidance_scale        = 2.0;   // >= 0, 0 disables CFG
+    double t_shift               = 0.1;   // > 0
+    double layer_penalty_factor  = 5.0;   // >= 0
+    double position_temperature  = 5.0;   // >= 0
+    double class_temperature     = 0.0;   // >= 0, 0 = greedy
+    bool   denoise               = true;
+    bool   preprocess_prompt     = true;
+    double chunk_duration        = 15.0;  // <= 0 disables chunking, max 3600
+    double chunk_threshold       = 30.0;  // > 0, max 3600
+    bool   postproc              = true;  // false rejected: streaming always post-processes
 };
 
 // One voice registration parsed from the POST /v1/audio/voices JSON body.
@@ -132,7 +156,39 @@ static void tts_json_error(httplib::Response & res, int status, const char * typ
     yyjson_mut_doc_free(doc);
 }
 
+// JSON number helpers for strict request validation. A number accepts int
+// or real, rejects bool / string / null / arrays and non-finite values.
+static bool tts_json_number(yyjson_val * v, double & out) {
+    if (!v || !yyjson_is_num(v)) {
+        return false;
+    }
+    double d = yyjson_get_num(v);
+    if (!std::isfinite(d) || d > (double) FLT_MAX || d < -(double) FLT_MAX) {
+        return false;
+    }
+    out = d;
+    return true;
+}
+
+// Strict integer: rejects real / bool / string / out-of-int64-range values.
+static bool tts_json_int(yyjson_val * v, int64_t & out) {
+    if (!v || !yyjson_is_int(v)) {
+        return false;
+    }
+    if (yyjson_is_uint(v)) {
+        uint64_t u = yyjson_get_uint(v);
+        if (u > (uint64_t) INT64_MAX) {
+            return false;
+        }
+        out = (int64_t) u;
+    } else {
+        out = yyjson_get_sint(v);
+    }
+    return true;
+}
+
 // Parse the OAI body into req. Returns false and fills err on bad input.
+// Unknown fields are silently ignored (OpenAI clients send model, etc.).
 static bool tts_parse_request(const std::string & body, tts_request & req, std::string & err) {
     yyjson_doc * doc = yyjson_read(body.c_str(), body.size(), 0);
     if (!doc) {
@@ -173,6 +229,150 @@ static bool tts_parse_request(const std::string & body, tts_request & req, std::
         return false;
     }
     req.seed = seed ? yyjson_get_sint(seed) : -1;
+
+    auto fail = [&](const std::string & msg) {
+        err = msg;
+        yyjson_doc_free(doc);
+        return false;
+    };
+
+    yyjson_val * v  = nullptr;
+    double       d  = 0.0;
+    char         msg[128];
+
+    v = yyjson_obj_get(root, "speed");
+    if (v) {
+        if (!tts_json_number(v, d)) {
+            return fail("'speed' must be a finite number");
+        }
+        if (d < 0.25 || d > 4.0) {
+            return fail("'speed' must be between 0.25 and 4.0");
+        }
+        req.speed = d;
+    }
+
+    v = yyjson_obj_get(root, "duration");
+    if (v) {
+        if (!tts_json_number(v, d)) {
+            return fail("'duration' must be a finite number");
+        }
+        if (d <= 0.0 || d > OV_SERVER_MAX_DURATION_SEC) {
+            snprintf(msg, sizeof(msg), "'duration' must be > 0 and <= %.1f", OV_SERVER_MAX_DURATION_SEC);
+            return fail(msg);
+        }
+        req.duration = d;
+    }
+
+    yyjson_val * ns    = yyjson_obj_get(root, "num_step");
+    yyjson_val * st    = yyjson_obj_get(root, "steps");
+    bool         has_n = ns != nullptr;
+    bool         has_s = st != nullptr;
+    int64_t      ns_v  = 0;
+    int64_t      st_v  = 0;
+    if (has_n) {
+        if (!tts_json_int(ns, ns_v) || ns_v < 1 || ns_v > 256) {
+            return fail("'num_step' must be an integer between 1 and 256");
+        }
+    }
+    if (has_s) {
+        if (!tts_json_int(st, st_v) || st_v < 1 || st_v > 256) {
+            return fail("'steps' must be an integer between 1 and 256");
+        }
+    }
+    if (has_n && has_s && ns_v != st_v) {
+        return fail("conflicting 'num_step' and 'steps'");
+    }
+    if (has_n) {
+        req.num_step = (int) ns_v;
+    } else if (has_s) {
+        req.num_step = (int) st_v;
+    }
+
+    v = yyjson_obj_get(root, "guidance_scale");
+    if (v) {
+        if (!tts_json_number(v, d) || d < 0.0) {
+            return fail("'guidance_scale' must be a finite number >= 0");
+        }
+        req.guidance_scale = d;
+    }
+
+    v = yyjson_obj_get(root, "t_shift");
+    if (v) {
+        if (!tts_json_number(v, d) || d <= 0.0) {
+            return fail("'t_shift' must be a finite number > 0");
+        }
+        req.t_shift = d;
+    }
+
+    v = yyjson_obj_get(root, "layer_penalty_factor");
+    if (v) {
+        if (!tts_json_number(v, d) || d < 0.0) {
+            return fail("'layer_penalty_factor' must be a finite number >= 0");
+        }
+        req.layer_penalty_factor = d;
+    }
+
+    v = yyjson_obj_get(root, "position_temperature");
+    if (v) {
+        if (!tts_json_number(v, d) || d < 0.0) {
+            return fail("'position_temperature' must be a finite number >= 0");
+        }
+        req.position_temperature = d;
+    }
+
+    v = yyjson_obj_get(root, "class_temperature");
+    if (v) {
+        if (!tts_json_number(v, d) || d < 0.0) {
+            return fail("'class_temperature' must be a finite number >= 0");
+        }
+        req.class_temperature = d;
+    }
+
+    v = yyjson_obj_get(root, "denoise");
+    if (v) {
+        if (!yyjson_is_bool(v)) {
+            return fail("'denoise' must be a boolean");
+        }
+        req.denoise = yyjson_get_bool(v);
+    }
+
+    v = yyjson_obj_get(root, "preprocess_prompt");
+    if (v) {
+        if (!yyjson_is_bool(v)) {
+            return fail("'preprocess_prompt' must be a boolean");
+        }
+        req.preprocess_prompt = yyjson_get_bool(v);
+    }
+
+    v = yyjson_obj_get(root, "chunk_duration");
+    if (v) {
+        if (!tts_json_number(v, d) || d > OV_SERVER_MAX_CHUNK_SEC) {
+            snprintf(msg, sizeof(msg), "'chunk_duration' must be a finite number <= %.1f", OV_SERVER_MAX_CHUNK_SEC);
+            return fail(msg);
+        }
+        req.chunk_duration = d;
+    }
+
+    v = yyjson_obj_get(root, "chunk_threshold");
+    if (v) {
+        if (!tts_json_number(v, d) || d <= 0.0 || d > OV_SERVER_MAX_CHUNK_SEC) {
+            snprintf(msg, sizeof(msg), "'chunk_threshold' must be a finite number > 0 and <= %.1f",
+                     OV_SERVER_MAX_CHUNK_SEC);
+            return fail(msg);
+        }
+        req.chunk_threshold = d;
+    }
+
+    v = yyjson_obj_get(root, "postproc");
+    if (v) {
+        if (!yyjson_is_bool(v)) {
+            return fail("'postproc' must be a boolean");
+        }
+        if (!yyjson_get_bool(v)) {
+            return fail("'postproc' cannot be false: the streaming HTTP server always post-processes audio");
+        }
+        req.postproc = true;
+    }
 
     yyjson_doc_free(doc);
 
@@ -218,8 +418,9 @@ static void tts_handle_speech(const tts_backend & be, const httplib::Request & h
             rc = be.synthesize(req, sink, synth_err);
         }
         if (rc != 0) {
-            tts_json_error(res, tts_status_to_http(rc), "server_error",
-                           synth_err.empty() ? "synthesis failed" : synth_err.c_str());
+            int         status = tts_status_to_http(rc);
+            const char * type   = (status == 400) ? "invalid_request_error" : "server_error";
+            tts_json_error(res, status, type, synth_err.empty() ? "synthesis failed" : synth_err.c_str());
             return;
         }
         std::string wav = audio_encode_wav(buf.data(), (int) buf.size(), 24000, WAV_S16);

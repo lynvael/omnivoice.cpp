@@ -215,6 +215,24 @@ int main(int argc, char ** argv) {
         p.text = req.input.c_str();
         p.lang = req.lang.empty() ? lang.c_str() : req.lang.c_str();
 
+        // Map the validated request generation parameters onto the ABI.
+        p.speed                   = (float) req.speed;
+        p.mg_num_step             = req.num_step;
+        p.mg_guidance_scale       = (float) req.guidance_scale;
+        p.mg_t_shift              = (float) req.t_shift;
+        p.mg_layer_penalty_factor = (float) req.layer_penalty_factor;
+        p.mg_position_temperature = (float) req.position_temperature;
+        p.mg_class_temperature    = (float) req.class_temperature;
+        p.denoise                 = req.denoise;
+        p.preprocess_prompt       = req.preprocess_prompt;
+        p.chunk_duration_sec      = (float) req.chunk_duration;
+        p.chunk_threshold_sec     = (float) req.chunk_threshold;
+        if (req.duration > 0.0) {
+            p.T_override = ov_duration_sec_to_tokens(ov, (float) req.duration);
+        } else {
+            p.T_override = 0;
+        }
+
         // Copy the registered codes out under the lock: the synthesis runs
         // for seconds, during which another connection may replace or
         // delete the entry.

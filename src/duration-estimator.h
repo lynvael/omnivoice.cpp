@@ -7,6 +7,7 @@
 // duration is known. Uses per-script phonetic weights and Unicode
 // category fallbacks to handle 600+ scripts uniformly.
 
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -1211,10 +1212,13 @@ static float duration_estimate(const std::string & target_text,
 // Number of target audio tokens for a synthesis call. Mirrors
 // OmniVoice._estimate_target_tokens: when no reference is available,
 // falls back to the canonical 'Nice to meet you.' anchor at 25 tokens.
-// Result is truncated to int (Python int() semantics) and floored to 1.
+// speed > 1 divides the estimate (faster speech), matching the Python
+// speed_factor. Result is truncated to int (Python int() semantics) and
+// floored to 1.
 static int duration_estimate_tokens(const std::string & target_text,
                                     const std::string & ref_text,
-                                    int                 ref_audio_tokens) {
+                                    int                 ref_audio_tokens,
+                                    float               speed = 1.0f) {
     std::string rt;
     int         rd;
     if (ref_audio_tokens > 0 && !ref_text.empty()) {
@@ -1224,8 +1228,16 @@ static int duration_estimate_tokens(const std::string & target_text,
         rt = "Nice to meet you.";
         rd = 25;
     }
-    float est    = duration_estimate(target_text, rt, (float) rd);
-    int   tokens = (int) est;
+    float est = duration_estimate(target_text, rt, (float) rd);
+    if (speed > 0.0f && speed != 1.0f) {
+        est /= speed;
+    }
+    // Clamp before the int cast so tiny speeds cannot overflow it.
+    if (est > (float) INT_MAX) {
+        est = (float) INT_MAX;
+    }
+    // (float) INT_MAX rounds to 2^31, so clamp the exact boundary too.
+    int tokens = (est >= (float) INT_MAX) ? INT_MAX : (int) est;
     if (tokens < 1) {
         tokens = 1;
     }

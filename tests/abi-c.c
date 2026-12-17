@@ -65,6 +65,10 @@ int main(void) {
         fprintf(stderr, "[Probe] default values do not match\n");
         return 1;
     }
+    if (params.speed != 1.0f) {
+        fprintf(stderr, "[Probe] tts_params speed default is not 1.0f\n");
+        return 1;
+    }
     if (iparams.abi_version != OV_ABI_VERSION || params.abi_version != OV_ABI_VERSION) {
         fprintf(stderr, "[Probe] abi_version not set by ov_*_default_params\n");
         return 1;
