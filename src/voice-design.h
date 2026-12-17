@@ -209,6 +209,14 @@ static void voice_design_init(VoiceDesign * vd) {
     add_pairs(style, sizeof(style) / sizeof(style[0]));
     add_flat(accents, sizeof(accents) / sizeof(accents[0]), false);
     add_flat(dialects, sizeof(dialects) / sizeof(dialects[0]), true);
+
+    // Project-local extension (omnivoice-lora): accept the fine-tuned speaker
+    // tag "mita" verbatim, mirroring the Python runtime patch
+    // `vd._INSTRUCT_ALL_VALID |= {"mita"}`. Deliberately NOT a member of any
+    // mutually exclusive category and not in valid_en/valid_zh: it never
+    // conflicts with other items, never gets translated, and passes through
+    // voice_design_normalize unchanged.
+    vd->all_valid.insert("mita");
 }
 
 // Whitespace strip (ASCII space and tab only, matching Python str.strip on
